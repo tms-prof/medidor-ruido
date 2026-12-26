@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Medidor de ruído da sala</title>
+<meta name="claude:search" content="Medidor de ruído para sala de aula que usa o microfone. Mostra o nível sonoro aproximado em decibéis com semáforo, o espectro de frequências e a nota musical detectada. Funciona como decibelímetro e afinador simples.">
+<!-- APARÊNCIA: cores (tema claro e escuro), tamanhos e disposição -->
+<style>
+:root{--bg:#f3f6f8;--card:#fff;--ink:#14242f;--mute:#506574;--line:#cbd6de;--v:#16804a;--a:#966300;--r:#c22f2f;box-sizing:border-box;color-scheme:light;padding:env(safe-area-inset-top,0) 0 env(safe-area-inset-bottom,0)}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#101b23;--card:#182732;--ink:#edf4f8;--mute:#a3b6c3;--line:#304654;--v:#4bd18a;--a:#ffc247;--r:#ff6f6b;color-scheme:dark}}
+:root[data-theme=dark]{--bg:#101b23;--card:#182732;--ink:#edf4f8;--mute:#a3b6c3;--line:#304654;--v:#4bd18a;--a:#ffc247;--r:#ff6f6b;color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif}
+main{max-width:34rem;margin:auto;padding:1rem}
+h1{font-size:1.35rem;margin:.2rem 0 1rem}
+h2{font-size:1rem;margin:0 0 .5rem}
+section{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:1rem;margin-bottom:.8rem}
+#nivel{text-align:center;border-width:6px;--c:var(--line);border-color:var(--c)}
+#db,#nota{font-size:4.5rem;font-weight:800;line-height:1.1;font-variant-numeric:tabular-nums}
+#estado{font-size:1.4rem;font-weight:700;color:var(--c)}
+p{margin:.4rem 0;color:var(--mute)}
+button{width:100%;padding:.9rem;font:700 1.1rem system-ui;border:0;border-radius:10px;background:var(--ink);color:var(--bg);margin-bottom:.8rem}
+canvas{width:100%;height:170px;display:block}
+label{display:block;margin-top:.6rem}
+input{width:100%}
+</style>
+</head>
+<body>
+<!-- ESTRUTURA: o que aparece na tela (botão, nível, espectro, nota e ajustes) -->
+<main>
+<h1>Medidor de ruído da sala</h1>
+<button id="btn">Ligar microfone</button>
+<p id="msg" role="status"></p>
+<section id="nivel">
+<div id="db">–</div>
+<p>decibéis (estimativa)</p>
+<div id="estado">Microfone desligado</div>
+<p id="resumo"></p>
+</section>
+<section>
+<h2>Espectro de potência</h2>
+<canvas id="c" aria-label="Gráfico do espectro de frequências"></canvas>
+<p id="pico">Frequência mais forte: –</p>
+</section>
+<section style="text-align:center">
+<h2>Nota musical</h2>
+<div id="nota">–</div>
+<p id="hz">Cante, assobie ou toque uma nota sustentada.</p>
+</section>
+<section>
+<h2>Ajustes</h2>
+<label>Calibração: <b id="vc">90</b>
+<input id="cal" type="range" min="60" max="130" value="90"></label>
+<label>Amarelo a partir de <b id="va">55</b> dB
+<input id="la" type="range" min="35" max="80" value="55"></label>
+<label>Vermelho a partir de <b id="vr">70</b> dB
+<input id="lr" type="range" min="50" max="100" value="70"></label>
+<p>Para calibrar, compare com um decibelímetro no mesmo lugar e mova o primeiro controle até os valores ficarem próximos. O som não é gravado nem enviado.</p>
+</section>
+</main>
+<script>
+// PREPARAÇÃO
+// $ é um atalho para buscar um elemento da página pelo id
+const $=id=>document.getElementById(id);
+// Os 12 semitons da escala, começando em Dó
+const NOTAS=['Dó','Dó#','Ré','Ré#','Mi','Fá','Fá#','Sol','Sol#','Lá','Lá#','Si'];
+// ctx: motor de áudio | stream: microfone | an: analisador (calcula a FFT)
+// tempo: forma de onda | freq: espectro | soma, n, max: estatísticas
+let ctx,stream,an,timer,tempo,freq,soma=0,n=0,max=0,suave=null;
+
+// Quando um ajuste muda, atualiza o número e reinicia média e máximo
+for(const [i,v] of [['cal','vc'],['la','va'],['lr','vr']]){
+  $(i).oninput=()=>{$(v).textContent=$(i).value;soma=n=max=0;suave=null};
+}
+
+// DESLIGAR: para o cronômetro, libera o microfone e fecha o áudio
+function parar(){
+  clearInterval(timer);
+  stream?.getTracks().forEach(t=>t.stop());
+  ctx?.close();
+  stream=ctx=null;
+  $('btn').textContent='Ligar microfone';
+  $('estado').textContent='Microfone desligado';
+}
+
+// LIGAR: o navegador só libera o microfone após um toque do usuário
+$('btn').onclick=async()=>{
+  if(ctx)return parar();
+  $('msg').textContent='';
+  $('btn').disabled=true;
+  try{
+    ctx=new (window.AudioContext||window.webkitAudioContext)();
+    // Desliga os filtros do celular, que alterariam o som medido
+    stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+    await ctx.resume();
+    // FFT com 4096 amostras; o smoothing suaviza a variação do gráfico
+    an=ctx.createAnalyser();
+    an.fftSize=4096;an.smoothingTimeConstant=.7;
+    ctx.createMediaStreamSource(stream).connect(an);
+    tempo=new Float32Array(an.fftSize);
+    freq=new Float32Array(an.frequencyBinCount);
+    soma=n=max=0;suave=null;
+    // Faz uma medição a cada 100 ms (10 por segundo)
+    timer=setInterval(medir,100);
+    $('btn').textContent='Desligar microfone';
+  }catch(e){
+    parar();
+    $('msg').textContent='Não foi possível usar o microfone. Abra esta página no Chrome ou Safari (não dentro de outro aplicativo) e permita o acesso.';
+  }
+  $('btn').disabled=false;
+};
+
+// Frequência fundamental por autocorrelação normalizada (método de McLeod)
+// NOTA: compara o sinal com cópias dele mesmo, deslocadas no tempo.
+// O deslocamento em que elas voltam a coincidir é o período da onda.
+// Frequência = amostras por segundo / período. Busca entre 60 e 2000 Hz.
+function fundamental(x,sr){
+  const W=2048,min=Math.floor(sr/2000),lim=Math.ceil(sr/60),d=[];
+  for(let t=0;t<=lim;t++){
+    let ac=0,m=0;
+    for(let i=0;i<W;i++){ac+=x[i]*x[i+t];m+=x[i]*x[i]+x[i+t]*x[i+t];}
+    d[t]=m?2*ac/m:0;
+  }
+  // Ignora o começo, em que o sinal sempre se parece consigo mesmo
+  let t=1;
+  while(t<lim&&d[t]>0)t++;
+  const picos=[];
+  for(;t<lim;t++)if(t>=min&&d[t]>0&&d[t]>d[t-1]&&d[t]>=d[t+1])picos.push(t);
+  const topo=Math.max(0,...picos.map(p=>d[p]));
+  // Pouca semelhança = ruído sem altura definida, então não há nota
+  if(topo<.85)return null;
+  const p=picos.find(p=>d[p]>=.9*topo);
+  // Ajusta uma parábola no pico para obter mais precisão
+  const a=d[p-1],b=d[p],c=d[p+1],den=a-2*b+c;
+  return sr/(p+(den?(a-c)/(2*den):0));
+}
+
+// MEDIÇÃO: nível, semáforo, nota e gráfico
+function medir(){
+  an.getFloatTimeDomainData(tempo);
+  an.getFloatFrequencyData(freq);
+  // RMS: raiz da média dos quadrados, ou seja, a "força" média do sinal
+  let q=0;for(const s of tempo)q+=s*s;
+  const rms=Math.sqrt(q/tempo.length);
+  // Converte para decibéis e soma a calibração (é uma estimativa)
+  const db=Math.max(0,20*Math.log10(rms||1e-8)+ +$('cal').value);
+  // Suaviza o número para que dê para ler
+  suave=suave===null?db:suave*.7+db*.3;
+  // A média em dB é feita sobre a energia, não sobre os próprios dB
+  soma+=10**(db/10);n++;max=Math.max(max,db);
+  $('db').textContent=Math.round(suave);
+  // Semáforo: vermelho, amarelo ou verde conforme os limites
+  const [txt,cor]=suave>=+$('lr').value?['Muito barulho','r']:suave>=+$('la').value?['Atenção','a']:['Ambiente tranquilo','v'];
+  $('estado').textContent=txt;
+  $('nivel').style.setProperty('--c',`var(--${cor})`);
+  $('resumo').textContent=`Média: ${Math.round(10*Math.log10(soma/n))} dB. Máximo: ${Math.round(max)} dB.`;
+  desenhar();
+  // Só procura nota se o som não for muito fraco
+  const f=rms>.005?fundamental(tempo,ctx.sampleRate):null;
+  if(f){
+    // Semitons a partir do Lá4 (440 Hz = número 69).
+    // Cents: centésimos de semitom que faltam ou sobram na afinação
+    const exato=12*Math.log2(f/440)+69,m=Math.round(exato),c=Math.round((exato-m)*100);
+    $('nota').textContent=NOTAS[m%12]+(Math.floor(m/12)-1);
+    $('hz').textContent=`${f.toFixed(1)} Hz, ${c===0?'afinada':Math.abs(c)+' cents '+(c>0?'acima':'abaixo')}`;
+  }else{
+    $('nota').textContent='–';
+    $('hz').textContent='Nenhuma nota definida no momento.';
+  }
+}
+
+// GRÁFICO: 60 barras de 60 Hz a 8000 Hz em escala logarítmica,
+// parecida com a forma como o ouvido percebe as alturas
+function desenhar(){
+  const c=$('c'),r=devicePixelRatio||1,w=c.clientWidth,h=170;
+  c.width=w*r;c.height=h*r;
+  const g=c.getContext('2d');g.scale(r,r);
+  const cs=getComputedStyle(document.documentElement),hzBin=ctx.sampleRate/an.fftSize;
+  const fMin=60,fMax=8000,pos=f=>Math.log(f/fMin)/Math.log(fMax/fMin)*w;
+  g.fillStyle=cs.getPropertyValue('--v');
+  const barras=60;
+  for(let k=0;k<barras;k++){
+    const a=Math.floor(fMin*(fMax/fMin)**(k/barras)/hzBin);
+    const b=Math.max(a+1,Math.floor(fMin*(fMax/fMin)**((k+1)/barras)/hzBin));
+    let v=-200;for(let i=a;i<b;i++)v=Math.max(v,freq[i]);
+    const alt=Math.max(0,Math.min(1,(v+100)/80))*(h-20);
+    g.fillRect(k*w/barras,h-18-alt,w/barras-1,alt);
+  }
+  g.fillStyle=cs.getPropertyValue('--mute');g.font='11px system-ui';g.textAlign='center';
+  for(const [f,t] of [[100,'100 Hz'],[440,'440'],[1000,'1 kHz'],[4000,'4 kHz']])g.fillText(t,pos(f),h-4);
+  // Procura a frequência mais forte do espectro
+  let p=Math.ceil(fMin/hzBin);
+  for(let i=p;i<fMax/hzBin;i++)if(freq[i]>freq[p])p=i;
+  $('pico').textContent='Frequência mais forte: '+(freq[p]>-80?Math.round(p*hzBin)+' Hz':'–');
+}
+</script>
+</body>
+</html>
